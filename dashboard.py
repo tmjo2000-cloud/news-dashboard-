@@ -9,11 +9,16 @@ import io
 import json
 import os
 import smtplib
+import sqlite3
+import sys
+from datetime import date
 from email.mime.text import MIMEText
+from email.utils import parsedate_to_datetime
 from urllib.parse import urlparse
 from flask import Flask, render_template_string, request, redirect, url_for, send_file
 import requests
 import anthropic
+from apscheduler.schedulers.background import BackgroundScheduler
 from openpyxl import Workbook
 from settings import (
     NAVER_CLIENT_ID,
@@ -33,8 +38,11 @@ SAVED_FIELDS = ["press", "title", "tone", "pubDate", "url"]
 KEYWORDS_FILE = "keywords.txt"  # 검색어 탭 목록 저장 파일
 TONE_CACHE_FILE = "tone_cache.json"  # 기사별 톤 분류 결과 캐시 (URL당 1회만 분류)
 ALERTED_FILE = "alerted_urls.txt"  # 이미 부정 알림 메일을 보낸 기사 URL 기록
+HISTORY_DB = "history.db"  # 통계용 기사 이력 저장소
 
 claude = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+
+TONE_COLORS = {"긍정": "#16a34a", "부정": "#dc2626", "중립": "#9ca3af"}
 
 PRESS_NAME_MAP = {
     "chosun.com": "조선일보",
@@ -96,49 +104,66 @@ PRESS_NAME_MAP = {
 app = Flask(__name__)
 
 BASE_STYLE = """
-    :root { color-scheme: light; }
-    body { font-family: "Segoe UI", sans-serif; margin: 0; background: #f6f7f9; color: #222; }
-    header { background: #1f2937; color: #fff; padding: 20px 32px; }
-    header h1 { margin: 0; font-size: 20px; }
-    header p { margin: 4px 0 0; color: #cbd5e1; font-size: 13px; }
-    nav { margin-top: 12px; }
-    nav a { color: #93c5fd; text-decoration: none; margin-right: 16px; font-size: 13px; }
+    :root {
+      color-scheme: light;
+      --navy: #0a1f44;
+      --navy-2: #10285c;
+      --brand: #1428a0;
+      --brand-dark: #0c1c78;
+      --brand-light: #e8eafb;
+      --bg: #f2f4f9;
+      --card-shadow: 0 2px 10px rgba(10, 31, 68, 0.08);
+    }
+    body { font-family: "Segoe UI", "Pretendard", sans-serif; margin: 0; background: var(--bg); color: #1c2333; }
+    header {
+      background: linear-gradient(135deg, var(--navy), var(--navy-2));
+      color: #fff; padding: 22px 32px;
+      border-bottom: 3px solid var(--brand);
+    }
+    header h1 { margin: 0; font-size: 20px; letter-spacing: -0.2px; }
+    header p { margin: 4px 0 0; color: #b9c2e0; font-size: 13px; }
+    nav { margin-top: 14px; }
+    nav a {
+      color: #dbe2f7; text-decoration: none; margin-right: 18px; font-size: 13px; font-weight: 500;
+      padding-bottom: 2px; border-bottom: 2px solid transparent;
+    }
+    nav a:hover { color: #fff; border-bottom-color: var(--brand); }
     main { padding: 24px 32px; }
     .search-box { margin-bottom: 20px; }
     .search-box input[type=text] {
-      padding: 8px 12px; border: 1px solid #cbd5e1; border-radius: 6px; width: 240px; font-size: 14px;
+      padding: 8px 12px; border: 1px solid #d3d9ea; border-radius: 6px; width: 240px; font-size: 14px;
     }
     .search-box button {
-      padding: 8px 16px; border: none; border-radius: 6px; background: #2563eb; color: #fff;
-      font-size: 14px; cursor: pointer;
+      padding: 8px 16px; border: none; border-radius: 6px; background: var(--brand); color: #fff;
+      font-size: 14px; cursor: pointer; font-weight: 500;
     }
-    .search-box button:hover { background: #1d4ed8; }
-    table { border-collapse: collapse; width: 100%; background: #fff; border-radius: 8px; overflow: hidden;
-      box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
-    th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid #eef0f2; font-size: 14px; }
-    th { background: #f1f3f5; color: #555; font-weight: 600; }
-    tr:hover { background: #f9fafb; }
+    .search-box button:hover { background: var(--brand-dark); }
+    table { border-collapse: collapse; width: 100%; background: #fff; border-radius: 12px; overflow: hidden;
+      box-shadow: var(--card-shadow); }
+    th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid #eef0f6; font-size: 14px; }
+    th { background: var(--brand-light); color: var(--navy); font-weight: 700; }
+    tr:hover { background: #f7f9ff; }
     .press { color: #666; font-size: 13px; }
     .save-btn {
-      padding: 5px 10px; border: 1px solid #2563eb; border-radius: 6px; background: #fff; color: #2563eb;
-      font-size: 13px; cursor: pointer;
+      padding: 5px 10px; border: 1px solid var(--brand); border-radius: 6px; background: #fff; color: var(--brand);
+      font-size: 13px; cursor: pointer; font-weight: 500;
     }
-    .save-btn:hover { background: #2563eb; color: #fff; }
+    .save-btn:hover { background: var(--brand); color: #fff; }
     .save-btn.saved { border-color: #16a34a; color: #16a34a; cursor: default; }
     .count-badge {
-      display: inline-block; background: #eef2ff; color: #4338ca; padding: 2px 10px; border-radius: 999px;
-      font-size: 13px; margin-left: 8px;
+      display: inline-block; background: var(--brand-light); color: var(--brand-dark); padding: 2px 10px;
+      border-radius: 999px; font-size: 13px; margin-left: 8px; font-weight: 600;
     }
     .tabs { display: flex; gap: 6px; margin-bottom: 16px; flex-wrap: wrap; }
     .tab-item {
       display: inline-flex; align-items: center; border-radius: 999px; background: #fff;
-      border: 1px solid #dde1e6; overflow: hidden;
+      border: 1px solid #d3d9ea; overflow: hidden;
     }
     .tab-item a {
-      padding: 6px 12px; color: #444; text-decoration: none; font-size: 13px;
+      padding: 6px 12px; color: #33395a; text-decoration: none; font-size: 13px;
     }
-    .tab-item a:hover { background: #eef2ff; }
-    .tab-item a.active { background: #2563eb; color: #fff; }
+    .tab-item a:hover { background: var(--brand-light); }
+    .tab-item a.active { background: var(--brand); color: #fff; }
     .tab-item form { display: inline; }
     .tab-remove {
       border: none; background: transparent; color: #999; cursor: pointer; padding: 6px 10px 6px 0;
@@ -150,18 +175,18 @@ BASE_STYLE = """
     .tone.부정 { background: #fee2e2; color: #dc2626; }
     .tone.중립 { background: #e5e7eb; color: #4b5563; }
     .export-btn {
-      display: inline-block; padding: 8px 16px; border-radius: 6px; background: #16a34a; color: #fff;
-      text-decoration: none; font-size: 14px; margin-bottom: 16px;
+      display: inline-block; padding: 8px 16px; border-radius: 6px; background: var(--brand); color: #fff;
+      text-decoration: none; font-size: 14px; margin-bottom: 16px; font-weight: 500;
     }
-    .export-btn:hover { background: #15803d; }
+    .export-btn:hover { background: var(--brand-dark); }
     .summary-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 16px; }
     .summary-card {
-      background: #fff; border-radius: 10px; padding: 16px 20px; box-shadow: 0 1px 3px rgba(0,0,0,0.08);
+      background: #fff; border-radius: 12px; padding: 16px 20px; box-shadow: var(--card-shadow);
       border-left: 4px solid #d1d5db;
     }
     .summary-card.has-negative { border-left-color: #dc2626; }
     .summary-card h3 { margin: 0 0 8px; font-size: 16px; }
-    .summary-card h3 a { color: #1f2937; text-decoration: none; }
+    .summary-card h3 a { color: var(--navy); text-decoration: none; }
     .summary-card .stats { font-size: 13px; color: #666; margin-bottom: 10px; }
     .summary-card .neg-count { color: #dc2626; font-weight: 700; }
     .summary-card ul { margin: 0; padding-left: 18px; font-size: 13px; }
@@ -169,6 +194,32 @@ BASE_STYLE = """
     .summary-card li a { color: #333; text-decoration: none; }
     .summary-card li a:hover { text-decoration: underline; }
     .summary-card .no-issue { color: #16a34a; font-size: 13px; }
+    .stats-section { background: #fff; border-radius: 12px; padding: 20px 24px; box-shadow: var(--card-shadow);
+      margin-bottom: 20px; }
+    .stats-section h2 { margin: 0 0 4px; font-size: 16px; color: var(--navy); }
+    .stats-section .sub { margin: 0 0 16px; font-size: 12px; color: #888; }
+    .legend { display: flex; gap: 16px; margin-bottom: 14px; font-size: 12px; color: #555; }
+    .legend .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px; }
+    .bar-row { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+    .bar-label { width: 100px; font-size: 13px; color: #444; flex-shrink: 0; }
+    .bar-track { flex: 1; background: #eef0f6; border-radius: 4px; height: 20px; display: flex; overflow: hidden; }
+    .bar-seg { height: 100%; }
+    .bar-total { width: 40px; text-align: right; font-size: 12px; color: #666; }
+    .status-form { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+    .status-select {
+      border-radius: 6px; border: 1px solid #d3d9ea; padding: 4px 6px; font-size: 12px; background: #eef0f6;
+      color: #555;
+    }
+    .status-select.status-확인함 { background: var(--brand-light); color: var(--brand-dark); border-color: #c3cbf0; }
+    .status-select.status-대응완료 { background: #dcfce7; color: #16a34a; border-color: #bbf7d0; }
+    .memo-input {
+      border-radius: 6px; border: 1px solid #d3d9ea; padding: 4px 6px; font-size: 12px; width: 90px;
+    }
+    .memo-save {
+      border: 1px solid #d3d9ea; border-radius: 6px; background: #fff; color: #555; font-size: 12px;
+      padding: 4px 8px; cursor: pointer;
+    }
+    .memo-save:hover { background: #eef0f6; }
 """
 
 PAGE_TEMPLATE = """
@@ -184,7 +235,7 @@ PAGE_TEMPLATE = """
   <header>
     <h1>실시간 기사 모니터링</h1>
     <p>{{ refresh }}초마다 자동 새로고침됩니다.</p>
-    <nav><a href="/">실시간 기사</a><a href="/summary">전체 요약</a><a href="/saved">저장한 기사</a></nav>
+    <nav><a href="/">실시간 기사</a><a href="/summary">전체 요약</a><a href="/stats">통계</a><a href="/saved">저장한 기사</a></nav>
   </header>
   <main>
     <div class="tabs">
@@ -204,12 +255,25 @@ PAGE_TEMPLATE = """
       <span class="count-badge">{{ articles|length }}건</span>
     </form>
     <table>
-      <tr><th>언론사</th><th>제목</th><th>톤</th><th>발행일</th><th>원문</th><th>저장</th></tr>
+      <tr><th>언론사</th><th>제목</th><th>톤</th><th>상태 / 메모</th><th>발행일</th><th>원문</th><th>저장</th></tr>
       {% for a in articles %}
       <tr>
         <td class="press">{{ a.press }}</td>
         <td>{{ a.title }}</td>
         <td><span class="tone {{ a.tone }}">{{ a.tone }}</span></td>
+        <td>
+          <form method="post" action="/update-status" class="status-form">
+            <input type="hidden" name="url" value="{{ a.url }}">
+            <input type="hidden" name="q" value="{{ keyword }}">
+            <select name="status" class="status-select status-{{ a.status }}" onchange="this.form.submit()">
+              {% for opt in status_options %}
+                <option value="{{ opt }}" {{ 'selected' if opt == a.status else '' }}>{{ opt }}</option>
+              {% endfor %}
+            </select>
+            <input type="text" name="memo" value="{{ a.memo }}" placeholder="메모" class="memo-input">
+            <button type="submit" class="memo-save">저장</button>
+          </form>
+        </td>
         <td>{{ a.pubDate }}</td>
         <td><a href="{{ a.url }}" target="_blank">기사 보기</a></td>
         <td>
@@ -248,7 +312,7 @@ SUMMARY_TEMPLATE = """
   <header>
     <h1>전체 요약</h1>
     <p>모니터링 중인 검색어 {{ summaries|length }}개, {{ refresh }}초마다 자동 새로고침됩니다.</p>
-    <nav><a href="/">실시간 기사</a><a href="/summary">전체 요약</a><a href="/saved">저장한 기사</a></nav>
+    <nav><a href="/">실시간 기사</a><a href="/summary">전체 요약</a><a href="/stats">통계</a><a href="/saved">저장한 기사</a></nav>
   </header>
   <main>
     <div class="summary-grid">
@@ -275,6 +339,77 @@ SUMMARY_TEMPLATE = """
 </html>
 """
 
+STATS_TEMPLATE = """
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>통계</title>
+  <style>""" + BASE_STYLE + """</style>
+</head>
+<body>
+  <header>
+    <h1>통계</h1>
+    <p>지금까지 수집한 기사 이력 기준입니다.</p>
+    <nav><a href="/">실시간 기사</a><a href="/summary">전체 요약</a><a href="/stats">통계</a><a href="/saved">저장한 기사</a></nav>
+  </header>
+  <main>
+    <div class="stats-section">
+      <h2>검색어별 톤 분포</h2>
+      <p class="sub">검색어마다 지금까지 쌓인 기사의 긍정/부정/중립 비율입니다.</p>
+      <div class="legend">
+        <span><span class="dot" style="background:#16a34a"></span>긍정</span>
+        <span><span class="dot" style="background:#dc2626"></span>부정</span>
+        <span><span class="dot" style="background:#9ca3af"></span>중립</span>
+      </div>
+      {% for row in tone_by_keyword %}
+      <div class="bar-row">
+        <div class="bar-label">{{ row.keyword }}</div>
+        <div class="bar-track" title="긍정 {{ row.긍정 }} · 부정 {{ row.부정 }} · 중립 {{ row.중립 }}">
+          {% if row.긍정 %}<div class="bar-seg" style="width:{{ row.긍정_pct }}%; background:#16a34a"></div>{% endif %}
+          {% if row.부정 %}<div class="bar-seg" style="width:{{ row.부정_pct }}%; background:#dc2626"></div>{% endif %}
+          {% if row.중립 %}<div class="bar-seg" style="width:{{ row.중립_pct }}%; background:#9ca3af"></div>{% endif %}
+        </div>
+        <div class="bar-total">{{ row.total }}건</div>
+      </div>
+      {% endfor %}
+    </div>
+
+    <div class="stats-section">
+      <h2>일별 기사량 추이 (최근 14일)</h2>
+      <p class="sub">발행일 기준, 전체 검색어 합계입니다.</p>
+      {% for row in daily_volume %}
+      <div class="bar-row">
+        <div class="bar-label">{{ row.date }}</div>
+        <div class="bar-track" title="{{ row.count }}건">
+          <div class="bar-seg" style="width:{{ row.pct }}%; background:#2563eb"></div>
+        </div>
+        <div class="bar-total">{{ row.count }}건</div>
+      </div>
+      {% endfor %}
+    </div>
+
+    <div class="stats-section">
+      <h2>부정 기사 많은 언론사 TOP 5</h2>
+      <p class="sub">지금까지 쌓인 이력 기준입니다.</p>
+      {% for row in top_negative_press %}
+      <div class="bar-row">
+        <div class="bar-label">{{ row.press }}</div>
+        <div class="bar-track" title="{{ row.count }}건">
+          <div class="bar-seg" style="width:{{ row.pct }}%; background:#dc2626"></div>
+        </div>
+        <div class="bar-total">{{ row.count }}건</div>
+      </div>
+      {% endfor %}
+      {% if not top_negative_press %}
+      <p class="sub">아직 부정 기사 이력이 없습니다.</p>
+      {% endif %}
+    </div>
+  </main>
+</body>
+</html>
+"""
+
 SAVED_TEMPLATE = """
 <!DOCTYPE html>
 <html>
@@ -287,7 +422,7 @@ SAVED_TEMPLATE = """
   <header>
     <h1>저장한 기사</h1>
     <p>총 {{ articles|length }}건 저장됨</p>
-    <nav><a href="/">실시간 기사</a><a href="/summary">전체 요약</a><a href="/saved">저장한 기사</a></nav>
+    <nav><a href="/">실시간 기사</a><a href="/summary">전체 요약</a><a href="/stats">통계</a><a href="/saved">저장한 기사</a></nav>
   </header>
   <main>
     <a class="export-btn" href="/saved/export">엑셀로 내보내기</a>
@@ -307,6 +442,62 @@ SAVED_TEMPLATE = """
 </body>
 </html>
 """
+
+
+STATUS_OPTIONS = ["미확인", "확인함", "대응완료"]
+
+
+def init_history_db():
+    with sqlite3.connect(HISTORY_DB) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS history (
+                keyword TEXT NOT NULL,
+                url TEXT NOT NULL,
+                press TEXT,
+                title TEXT,
+                tone TEXT,
+                pub_date TEXT,
+                status TEXT NOT NULL DEFAULT '미확인',
+                memo TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (keyword, url)
+            )
+        """)
+        existing_columns = {row[1] for row in conn.execute("PRAGMA table_info(history)")}
+        if "status" not in existing_columns:
+            conn.execute("ALTER TABLE history ADD COLUMN status TEXT NOT NULL DEFAULT '미확인'")
+        if "memo" not in existing_columns:
+            conn.execute("ALTER TABLE history ADD COLUMN memo TEXT NOT NULL DEFAULT ''")
+
+
+def record_history(keyword, article):
+    try:
+        pub_date = parsedate_to_datetime(article["pubDate"]).date().isoformat()
+    except (TypeError, ValueError):
+        pub_date = date.today().isoformat()
+    with sqlite3.connect(HISTORY_DB) as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO history (keyword, url, press, title, tone, pub_date) VALUES (?, ?, ?, ?, ?, ?)",
+            (keyword, article["url"], article["press"], article["title"], article["tone"], pub_date),
+        )
+
+
+def load_statuses(keyword):
+    with sqlite3.connect(HISTORY_DB) as conn:
+        rows = conn.execute(
+            "SELECT url, status, memo FROM history WHERE keyword = ?", (keyword,)
+        ).fetchall()
+    return {url: {"status": status, "memo": memo} for url, status, memo in rows}
+
+
+def update_status(keyword, url, status, memo):
+    with sqlite3.connect(HISTORY_DB) as conn:
+        conn.execute(
+            "UPDATE history SET status = ?, memo = ? WHERE keyword = ? AND url = ?",
+            (status, memo, keyword, url),
+        )
+
+
+init_history_db()
 
 
 def fetch_articles(keyword, display=30):
@@ -379,15 +570,17 @@ def attach_tones(articles, keyword):
         cache_key = f"{keyword}::{article['url']}"
         if cache_key in cache:
             article["tone"] = cache[cache_key]
-            continue
-        try:
-            tone = classify_tone(article["title"], keyword)
-            cache[cache_key] = tone
-            changed = True
-            newly_classified_urls.add(article["url"])
-        except Exception:
-            tone = "미분류"
-        article["tone"] = tone
+        else:
+            try:
+                tone = classify_tone(article["title"], keyword)
+                cache[cache_key] = tone
+                changed = True
+                newly_classified_urls.add(article["url"])
+            except Exception:
+                tone = "미분류"
+            article["tone"] = tone
+        if article["tone"] != "미분류":
+            record_history(keyword, article)
     if changed:
         save_tone_cache(cache)
     return articles, newly_classified_urls
@@ -428,6 +621,48 @@ def send_negative_alerts(articles, newly_classified_urls):
         ):
             send_negative_alert(article)
             mark_alerted(article["url"])
+
+
+def build_daily_summary(target_date=None):
+    target_date = target_date or date.today().isoformat()
+    with sqlite3.connect(HISTORY_DB) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT keyword, press, title, tone, url FROM history WHERE pub_date = ?", (target_date,)
+        ).fetchall()
+
+    by_keyword = {}
+    for r in rows:
+        entry = by_keyword.setdefault(r["keyword"], {"긍정": 0, "부정": 0, "중립": 0, "negatives": []})
+        if r["tone"] in entry:
+            entry[r["tone"]] += 1
+        if r["tone"] == "부정":
+            entry["negatives"].append({"title": r["title"], "press": r["press"], "url": r["url"]})
+    return target_date, by_keyword
+
+
+def send_daily_summary_email(target_date=None):
+    target_date, by_keyword = build_daily_summary(target_date)
+
+    lines = [f"{target_date} 언론 모니터링 일일 요약\n"]
+    if not by_keyword:
+        lines.append("오늘 수집된 기사가 없습니다.")
+    for keyword, stats in by_keyword.items():
+        total = stats["긍정"] + stats["부정"] + stats["중립"]
+        lines.append(f"■ {keyword} — 총 {total}건 (긍정 {stats['긍정']} / 부정 {stats['부정']} / 중립 {stats['중립']})")
+        for neg in stats["negatives"]:
+            lines.append(f"  - [부정] {neg['title']} ({neg['press']}) {neg['url']}")
+        lines.append("")
+
+    msg = MIMEText("\n".join(lines))
+    msg["Subject"] = f"[일일 요약] {target_date} 언론 모니터링"
+    msg["From"] = EMAIL_SENDER
+    msg["To"] = EMAIL_RECEIVER
+
+    with smtplib.SMTP(SMTP_SERVER, SMTP_PORT) as server:
+        server.starttls()
+        server.login(EMAIL_SENDER, EMAIL_APP_PASSWORD)
+        server.send_message(msg)
 
 
 def load_keywords():
@@ -482,6 +717,11 @@ def dashboard():
     articles, newly_classified_urls = attach_tones(fetch_articles(keyword), keyword)
     send_negative_alerts(articles, newly_classified_urls)
     saved_urls = {a["url"] for a in load_saved_articles()}
+    statuses = load_statuses(keyword)
+    for article in articles:
+        info = statuses.get(article["url"], {"status": "미확인", "memo": ""})
+        article["status"] = info["status"]
+        article["memo"] = info["memo"]
     return render_template_string(
         PAGE_TEMPLATE,
         articles=articles,
@@ -489,6 +729,7 @@ def dashboard():
         keywords=load_keywords(),
         refresh=REFRESH_SECONDS,
         saved_urls=saved_urls,
+        status_options=STATUS_OPTIONS,
     )
 
 
@@ -508,10 +749,70 @@ def summary():
     return render_template_string(SUMMARY_TEMPLATE, summaries=summaries, refresh=REFRESH_SECONDS)
 
 
+@app.route("/stats")
+def stats():
+    with sqlite3.connect(HISTORY_DB) as conn:
+        conn.row_factory = sqlite3.Row
+
+        tone_rows = conn.execute(
+            "SELECT keyword, tone, COUNT(*) AS cnt FROM history GROUP BY keyword, tone"
+        ).fetchall()
+        tone_by_keyword = {}
+        for r in tone_rows:
+            entry = tone_by_keyword.setdefault(r["keyword"], {"긍정": 0, "부정": 0, "중립": 0})
+            if r["tone"] in entry:
+                entry[r["tone"]] = r["cnt"]
+        tone_by_keyword_list = []
+        for keyword, counts in tone_by_keyword.items():
+            total = counts["긍정"] + counts["부정"] + counts["중립"]
+            row = {"keyword": keyword, "total": total, **counts}
+            for tone in ["긍정", "부정", "중립"]:
+                row[f"{tone}_pct"] = round(counts[tone] / total * 100, 1) if total else 0
+            tone_by_keyword_list.append(row)
+
+        volume_rows = conn.execute(
+            """SELECT pub_date, COUNT(*) AS cnt FROM history
+               WHERE pub_date >= date('now', '-14 days')
+               GROUP BY pub_date ORDER BY pub_date"""
+        ).fetchall()
+        max_volume = max((r["cnt"] for r in volume_rows), default=1)
+        daily_volume = [
+            {"date": r["pub_date"], "count": r["cnt"], "pct": round(r["cnt"] / max_volume * 100, 1)}
+            for r in volume_rows
+        ]
+
+        press_rows = conn.execute(
+            """SELECT press, COUNT(*) AS cnt FROM history WHERE tone = '부정'
+               GROUP BY press ORDER BY cnt DESC LIMIT 5"""
+        ).fetchall()
+        max_press = max((r["cnt"] for r in press_rows), default=1)
+        top_negative_press = [
+            {"press": r["press"], "count": r["cnt"], "pct": round(r["cnt"] / max_press * 100, 1)}
+            for r in press_rows
+        ]
+
+    return render_template_string(
+        STATS_TEMPLATE,
+        tone_by_keyword=tone_by_keyword_list,
+        daily_volume=daily_volume,
+        top_negative_press=top_negative_press,
+    )
+
+
 @app.route("/remove-keyword", methods=["POST"])
 def remove_keyword_route():
     remove_keyword(request.form.get("keyword", ""))
     return redirect(url_for("dashboard"))
+
+
+@app.route("/update-status", methods=["POST"])
+def update_status_route():
+    keyword = request.form.get("q", DEFAULT_KEYWORD)
+    url = request.form.get("url", "")
+    status = request.form.get("status", "미확인")
+    memo = request.form.get("memo", "")
+    update_status(keyword, url, status, memo)
+    return redirect(url_for("dashboard", q=keyword))
 
 
 @app.route("/save", methods=["POST"])
@@ -546,6 +847,26 @@ def export_saved():
         download_name="저장한_기사.xlsx",
         mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
+
+
+@app.route("/send-daily-summary")
+def send_daily_summary_route():
+    send_daily_summary_email()
+    return "요약 메일을 발송했습니다. <a href='/'>돌아가기</a>"
+
+
+def _is_flask_debug_reloader_parent():
+    return (
+        "gunicorn" not in sys.argv[0]
+        and os.environ.get("WERKZEUG_RUN_MAIN") is None
+        and os.environ.get("FLASK_DEBUG", "true").lower() == "true"
+    )
+
+
+if not _is_flask_debug_reloader_parent():
+    scheduler = BackgroundScheduler()
+    scheduler.add_job(send_daily_summary_email, "cron", hour=9, minute=0)
+    scheduler.start()
 
 
 if __name__ == "__main__":
